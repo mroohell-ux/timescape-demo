@@ -107,6 +107,7 @@ import com.google.android.material.navigation.NavigationView
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.slider.Slider
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import android.webkit.MimeTypeMap
 import android.media.MediaMetadataRetriever
@@ -116,7 +117,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.IOException
 import java.io.OutputStreamWriter
+import java.io.StringReader
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -134,6 +137,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -1180,6 +1184,12 @@ class MainActivity : AppCompatActivity() {
                     if (currentFlow()?.id == VIDEO_FLOW_ID) {
                         snackbar(getString(R.string.snackbar_video_folder_missing))
                     } else showAddCardDialog()
+                    true
+                }
+                R.id.action_import_text_cards -> {
+                    if (currentFlow()?.id == VIDEO_FLOW_ID) {
+                        snackbar(getString(R.string.snackbar_video_folder_missing))
+                    } else showImportTextCardsDialog()
                     true
                 }
                 R.id.action_add_image_card -> {
@@ -2558,15 +2568,17 @@ class MainActivity : AppCompatActivity() {
         showCardEditor(
             initialTitle = "",
             initialSnippet = "",
+            initialBackSnippet = null,
             initialTextColor = Color.WHITE,
             isNew = true,
-            onSave = { title, snippet, textColor ->
+            onSave = { title, snippet, backSnippet, textColor ->
                 val finalTitle = title.trim()
                 val finalSnippet = snippet.trim().ifBlank { "Tap to edit this card." }
                 val card = CardItem(
                     id = nextCardId++,
                     title = finalTitle,
                     snippet = finalSnippet,
+                    backSnippet = backSnippet,
                     textColor = textColor,
                     updatedAt = System.currentTimeMillis()
                 )
@@ -2586,6 +2598,129 @@ class MainActivity : AppCompatActivity() {
             return
         }
         startImageCardPicker(ImageCardRequest.Create(flow.id))
+    }
+
+    private fun showImportTextCardsDialog() {
+        val flow = currentFlow()
+        if (flow == null) {
+            snackbar(getString(R.string.snackbar_add_flow_first))
+            return
+        }
+        val view = layoutInflater.inflate(R.layout.dialog_import_text_cards, null)
+        val input = view.findViewById<EditText>(R.id.inputTextCardJson)
+        view.findViewById<TextView>(R.id.textTextCardImportTarget).text =
+            getString(R.string.dialog_import_text_cards_message, flow.name)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.dialog_import_text_cards_title)
+            .setView(view)
+            .setPositiveButton(R.string.dialog_import_text_cards_action, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        var importJob: Job? = null
+        fun reportError(error: Exception) {
+            Log.w(TAG, "Failed to parse pasted text cards", error)
+            val reason = error.localizedMessage ?: error.javaClass.simpleName
+            input.error = getString(R.string.dialog_import_text_cards_error, reason)
+        }
+        dialog.setOnDismissListener { importJob?.cancel() }
+        dialog.setOnShowListener {
+            val importButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                importJob?.cancel()
+                dialog.dismiss()
+            }
+            importButton.setOnClickListener {
+                val text = input.text.toString()
+                input.error = null
+                input.isEnabled = false
+                importButton.isEnabled = false
+                importJob = lifecycleScope.launch {
+                    val importedCards = try {
+                        withContext(Dispatchers.Default) { parseTextCardImport(text) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: IOException) {
+                        reportError(error)
+                        return@launch
+                    } catch (error: IllegalArgumentException) {
+                        reportError(error)
+                        return@launch
+                    } catch (error: IllegalStateException) {
+                        reportError(error)
+                        return@launch
+                    } catch (error: JSONException) {
+                        reportError(error)
+                        return@launch
+                    } finally {
+                        input.isEnabled = true
+                        importButton.isEnabled = true
+                        if (input.error != null) input.requestFocus()
+                    }
+                    if (!dialog.isShowing) return@launch
+                    val targetFlow = flows.firstOrNull { it.id == flow.id }
+                    if (targetFlow == null) {
+                        snackbar(getString(R.string.snackbar_flow_not_found_for_import))
+                        dialog.dismiss()
+                        return@launch
+                    }
+                    val now = System.currentTimeMillis()
+                    val cards = importedCards.map { imported ->
+                        CardItem(
+                            id = nextCardId++,
+                            title = "",
+                            snippet = imported.front,
+                            backSnippet = imported.back,
+                            textColor = Color.WHITE,
+                            updatedAt = now
+                        )
+                    }
+                    targetFlow.cards.addAll(0, cards)
+                    flowShuffleStates[targetFlow.id]?.originalOrder?.addAll(0, cards.map { it.id })
+                    refreshFlow(targetFlow, scrollToTop = true)
+                    saveState()
+                    importJob = null
+                    dialog.dismiss()
+                    snackbar(resources.getQuantityString(
+                        R.plurals.snackbar_imported_text_cards, cards.size, cards.size, targetFlow.name
+                    ))
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun parseTextCardImport(text: String): List<ImportedTextCard> {
+        require(text.isNotBlank()) { getString(R.string.text_card_import_empty_input) }
+        val root = JsonReader(StringReader(text)).use { reader ->
+            require(reader.peek() == JsonToken.BEGIN_OBJECT) {
+                getString(R.string.text_card_import_object_required)
+            }
+            val value = readJsonObject(reader)
+            require(reader.peek() == JsonToken.END_DOCUMENT) {
+                getString(R.string.text_card_import_trailing_data)
+            }
+            value
+        }
+        require(root.opt("version") == 1L) { getString(R.string.text_card_import_version_invalid) }
+        require(!root.has("title") || root.opt("title") is String) {
+            getString(R.string.text_card_import_title_invalid)
+        }
+        val cards = root.optJSONArray("cards")
+        require(cards != null && cards.length() > 0) {
+            getString(R.string.text_card_import_cards_required)
+        }
+        return (0 until cards.length()).map { index ->
+            val card = cards.optJSONObject(index)
+            val front = card?.opt("front") as? String
+            val back = card?.opt("back") as? String
+            require(!front.isNullOrBlank()) {
+                getString(R.string.text_card_import_front_invalid, index + 1)
+            }
+            require(back != null) {
+                getString(R.string.text_card_import_back_invalid, index + 1)
+            }
+            ImportedTextCard(front, back.takeIf { it.isNotBlank() })
+        }
     }
 
     private fun showAddPdfCardDialog() {
@@ -2695,12 +2830,15 @@ class MainActivity : AppCompatActivity() {
             showCardEditor(
                 initialTitle = card.title,
                 initialSnippet = card.snippet,
+                initialBackSnippet = card.backSnippet,
                 initialTextColor = card.textColor,
                 isNew = false,
-                onSave = { newTitle, newSnippet, newColor ->
+                face = face,
+                onSave = { newTitle, newSnippet, newBackSnippet, newColor ->
                     card.title = newTitle.trim()
                     val snippetValue = newSnippet.trim()
                     if (snippetValue.isNotEmpty()) card.snippet = snippetValue
+                    card.backSnippet = newBackSnippet
                     card.textColor = newColor
                     card.updatedAt = System.currentTimeMillis()
                     refreshFlow(flow, scrollToTop = false)
@@ -3842,17 +3980,21 @@ class MainActivity : AppCompatActivity() {
     private fun showCardEditor(
         initialTitle: String,
         initialSnippet: String,
+        initialBackSnippet: String?,
         initialTextColor: Int,
         isNew: Boolean,
-        onSave: (title: String, snippet: String, textColor: Int) -> Unit,
+        face: HandwritingFace = HandwritingFace.FRONT,
+        onSave: (title: String, snippet: String, backSnippet: String?, textColor: Int) -> Unit,
         onDelete: (() -> Unit)? = null
     ) {
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_edit_card, null, false)
         val titleInput = dialogView.findViewById<EditText>(R.id.inputTitle)
         val snippetInput = dialogView.findViewById<EditText>(R.id.inputSnippet)
+        val backSnippetInput = dialogView.findViewById<EditText>(R.id.inputBackSnippet)
         val textColorGroup = dialogView.findViewById<ChipGroup>(R.id.groupTextColors)
         titleInput.setText(initialTitle)
         snippetInput.setText(initialSnippet)
+        backSnippetInput.setText(initialBackSnippet.orEmpty())
 
         data class NamedColor(val color: Int, val label: String)
 
@@ -3915,13 +4057,26 @@ class MainActivity : AppCompatActivity() {
             .setTitle(if (isNew) getString(R.string.dialog_add_card_title) else getString(R.string.dialog_edit_card_title))
             .setView(dialogView)
             .setPositiveButton(R.string.dialog_save) { _, _ ->
-                onSave(titleInput.text.toString(), snippetInput.text.toString(), selectedTextColor)
+                onSave(
+                    titleInput.text.toString(),
+                    snippetInput.text.toString(),
+                    backSnippetInput.text.toString().trim().takeIf { it.isNotEmpty() },
+                    selectedTextColor
+                )
             }
             .setNegativeButton(android.R.string.cancel, null)
         if (onDelete != null) {
             builder.setNeutralButton(R.string.dialog_delete) { _, _ -> onDelete() }
         }
-        builder.show()
+        val dialog = builder.create()
+        dialog.setOnShowListener {
+            if (!isNew) {
+                val input = if (face == HandwritingFace.BACK) backSnippetInput else snippetInput
+                input.requestFocus()
+                input.setSelection(input.text.length)
+            }
+        }
+        dialog.show()
     }
 
     private fun showHandwritingDialog(
@@ -9020,6 +9175,8 @@ class MainActivity : AppCompatActivity() {
     private data class ImportPayload(val flows: List<ImportedFlow>, val cardCount: Int, val warnings: List<String>)
 
     private data class ImportedFlow(val name: String, val cards: List<ImportedCard>)
+
+    private data class ImportedTextCard(val front: String, val back: String?)
 
     private sealed interface CreatedFile {
         data class Handwriting(val path: String) : CreatedFile

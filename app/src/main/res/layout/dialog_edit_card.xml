@@ -33,6 +33,18 @@
             android:maxLines="6"
             android:gravity="top|start" />
 
+        <EditText
+            android:id="@+id/inputBackSnippet"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="@string/dialog_back_snippet_hint"
+            android:importantForAutofill="no"
+            android:inputType="textCapSentences|textMultiLine"
+            android:minLines="3"
+            android:maxLines="6"
+            android:gravity="top|start" />
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
